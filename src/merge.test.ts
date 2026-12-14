@@ -878,3 +878,152 @@ describe('pr.merge merge trains and auto-merge', () => {
     await conforms(response, 'refused');
   });
 });
+
+describe('pr.merge branch protection and approval rules', () => {
+  const options = (gitlab: FakeGitLab) => ({
+    token: 'token',
+    fetch: gitlab.fetch,
+    sleep: async () => {},
+  });
+
+  test('refuses before writing when user.can_merge is false (e.g. Developer bot targeting protected main)', async () => {
+    const gitlab = fakeGitLab([
+      [`GET ${MR}`, { body: mr({ target_branch: 'main', user: { can_merge: false } }) }],
+    ]);
+    const { ctx, phases } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response.ok ? '' : response.error.message).toContain('"main"');
+    expect(response.ok ? '' : response.error.message).toContain('protected branch');
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'authorization' },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        observed: { number: 7, state: 'open', base: 'main' },
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    await conforms(response, 'refused');
+    expect(gitlab.writes()).toEqual([]);
+    expect(phases).toEqual([]);
+  });
+
+  test('refuses before writing when detailed_merge_status is not_approved (missing approvals)', async () => {
+    const gitlab = fakeGitLab([
+      [
+        `GET ${MR}`,
+        {
+          body: mr({
+            target_branch: 'main',
+            detailed_merge_status: 'not_approved',
+            user: { can_merge: true },
+          }),
+        },
+      ],
+    ]);
+    const { ctx, phases } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response.ok ? '' : response.error.message).toContain('approvals');
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        observed: { number: 7, state: 'open' },
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    await conforms(response, 'refused');
+    expect(gitlab.writes()).toEqual([]);
+    expect(phases).toEqual([]);
+  });
+
+  test('PUT .../merge returning HTTP 401 maps to refused (never verification_failed) and clarifies branch protection', async () => {
+    const gitlab = fakeGitLab([
+      projectRoute,
+      [`GET ${MR}`, { body: mr({ target_branch: 'main' }) }],
+      [`PUT ${MERGE}`, { status: 401, body: { message: '401 Unauthorized' } }],
+    ]);
+    const response = await handleGitLabOperation(request, options(gitlab));
+    expect(response.ok ? '' : response.error.message).toContain('"main"');
+    expect(response.ok ? '' : response.error.message).toContain('protected branch');
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'authorization', status: 401 },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    await conforms(response, 'refused');
+  });
+
+  test.each([
+    [403, 'authorization', { message: '403 Forbidden' }],
+    [405, 'conflict', { message: '405 Method Not Allowed' }],
+    [406, 'conflict', { message: 'Branch cannot be merged' }],
+    [422, 'conflict', { message: 'Approvals required before merging' }],
+  ] as const)(
+    'PUT .../merge returning HTTP %d (missing approvals or protection change mid-flight) maps to refused, never verification_failed',
+    async (status, kind, body) => {
+      const gitlab = fakeGitLab([
+        projectRoute,
+        [`GET ${MR}`, { body: mr({ target_branch: 'main', detailed_merge_status: 'mergeable' }) }],
+        [`PUT ${MERGE}`, { status, body }],
+      ]);
+      const response = await handleGitLabOperation(request, options(gitlab));
+      expect(response).toMatchObject({
+        ok: false,
+        error: { kind, status },
+        mutation: {
+          op: 'pr.merge',
+          outcome: 'refused',
+          merge: { method: 'squash', conditions: { head: HEAD } },
+        },
+      });
+      await conforms(response, 'refused');
+    }
+  );
+
+  test('applies merge into epic/* when user.can_merge is true and approvals/checks are satisfied', async () => {
+    const epicMr = mr({
+      target_branch: 'epic/demo',
+      detailed_merge_status: 'mergeable',
+      user: { can_merge: true },
+    });
+    const epicMerged = merged({
+      target_branch: 'epic/demo',
+      detailed_merge_status: 'not_open',
+      user: { can_merge: true },
+    });
+    const state = { accepted: false };
+    const gitlab = fakeGitLab([
+      projectRoute,
+      [`GET ${MR}`, (): Reply => ({ body: state.accepted ? epicMerged : epicMr })],
+      [
+        `PUT ${MERGE}`,
+        (): Reply => {
+          state.accepted = true;
+          return { body: epicMr };
+        },
+      ],
+      commitRoute,
+    ]);
+    const response = await handleGitLabOperation(request, options(gitlab));
+    expect(response).toMatchObject({
+      ok: true,
+      result: {
+        op: 'pr.merge',
+        value: {
+          outcome: 'applied',
+          pr: { base: 'epic/demo', state: 'merged' },
+          landed: { commit: LANDED, tree: null, parents: PARENTS },
+        },
+      },
+    });
+    await conforms(response, 'applied');
+  });
+});

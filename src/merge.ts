@@ -8,7 +8,7 @@ import {
   type ForgePrRecord,
   type ForgeResponse,
 } from '@archon/forge/operations';
-import { gitlabGet, gitlabRequest, projectUrl } from './api';
+import { GitLabError, gitlabGet, gitlabRequest, projectUrl } from './api';
 import type { WriteContext } from './lifecycle';
 import { applied, failure, refused, unverified } from './mutation-outcome';
 import { headRevision, readMergeRequestUntil, unreadable } from './pull-requests';
@@ -120,6 +120,28 @@ export async function mergeMergeRequest(
       { pr: observed }
     );
   }
+  // GitLab reports whether the authenticated token may merge into the target branch (e.g.,
+  // Maintainers-only protected `main` for a Developer bot). Refusing before writing avoids a
+  // `PUT .../merge` HTTP 401 that callers might mistake for an expired credential, and guarantees
+  // nothing is submitted.
+  if (before.user?.can_merge === false) {
+    return refused(
+      request,
+      {
+        kind: 'authorization',
+        message: `Authenticated user is not allowed to merge into target branch "${before.target_branch}" (protected branch or insufficient merge role)`,
+      },
+      { pr: observed }
+    );
+  }
+  // GitLab reports `detailed_merge_status: "not_approved"` when required MR approval rules are
+  // not yet satisfied. Refusing before writing guarantees nothing is submitted and reports a
+  // definitive refusal rather than an ambiguous write failure.
+  if (before.detailed_merge_status === 'not_approved') {
+    return refused(request, conflict('Merge request requires approvals before merging'), {
+      pr: observed,
+    });
+  }
   // GitLab applies the `squash` a merge sends only when it is true, so a merge request already
   // set to squash (its own box ticked, or the project's default) squashes whatever `squash:
   // false` says. `squash_on_merge` is what GitLab will do; `squash` is the merge request's own
@@ -157,16 +179,35 @@ export async function mergeMergeRequest(
   // GitLab enforces `sha` atomically: it refuses a merge whose head is not the one named,
   // so a push between the read above and this write cannot be merged unreviewed.
   ctx.submit('submitted');
-  await gitlabRequest(
-    ctx.fetch,
-    ctx.token,
-    projectUrl(repo, `/merge_requests/${String(number)}/merge`),
-    { method: 'PUT', body: JSON.stringify({ sha: approvedHead, squash: request.method === 'squash' }) },
-    () => {
-      ctx.submit('acknowledged');
-    },
-    'text'
-  );
+  try {
+    await gitlabRequest(
+      ctx.fetch,
+      ctx.token,
+      projectUrl(repo, `/merge_requests/${String(number)}/merge`),
+      { method: 'PUT', body: JSON.stringify({ sha: approvedHead, squash: request.method === 'squash' }) },
+      () => {
+        ctx.submit('acknowledged');
+      },
+      'text'
+    );
+  } catch (cause) {
+    // GitLab's `PUT .../merge` returns HTTP 401 (`unauthorized!`) when `can_be_merged_by?` is
+    // false (e.g., Developer merging into Maintainers-only `main`). Because the pre-write reads
+    // already succeeded with this token, clarify that the refusal is branch-protection/role
+    // authorization rather than an expired credential.
+    if (cause instanceof GitLabError && cause.detail.status === 401) {
+      throw new GitLabError(
+        {
+          kind: 'authorization',
+          status: 401,
+          message: `GitLab refused merge into target branch "${before.target_branch}" with HTTP 401 (protected branch or insufficient merge role)`,
+        },
+        true,
+        { cause }
+      );
+    }
+    throw cause;
+  }
 
   // GitLab accepts a merge and runs it in a background job, so the merge request reads as
   // merged only some time after the acknowledgement. One still open when the waits run out is

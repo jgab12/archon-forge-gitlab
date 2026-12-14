@@ -89,7 +89,12 @@ argument from your own config, never from repository config.
 - **Merges:** `pr.merge` passes the approved head as GitLab's `sha` parameter, so GitLab refuses
   the merge if the head moved. Only the `head` condition is enforced; `base` and `tree` are
   refused before writing. `squash` maps to GitLab's `squash` flag. The project's merge method
-  (merge commit, semi-linear, fast-forward) still applies.
+  (merge commit, semi-linear, fast-forward) still applies. When GitLab reports `user.can_merge:
+  false` (e.g., a Developer token targeting a Maintainers-only protected branch such as `main`)
+  or `detailed_merge_status: "not_approved"` (missing required approvals), `pr.merge` refuses
+  before writing (`outcome: "refused"`); an HTTP `401`/`403`/`405`/`406`/`422` refusal from
+  `PUT …/merge` also maps cleanly to `refused` (never `verification_failed`), with HTTP `401`
+  clarified as a protected-branch/merge-role refusal rather than an expired credential.
 - **Merge trains:** Factory projects must not use GitLab merge trains. `pr.merge` requires an
   immediate merge with read-back proof of the landed commit, whereas merge trains run asynchronous
   multi-MR pipelines (and direct `PUT …/merge` without `auto_merge` either bypasses an active train
