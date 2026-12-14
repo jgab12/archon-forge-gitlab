@@ -9,6 +9,8 @@ export interface RecordedCall {
   readonly method: string;
   /** Path after `/api/v4`, decoded, such as `/projects/group/app/merge_requests/7`. */
   readonly path: string;
+  /** Raw wire URL pathname before decoding, e.g. `/api/v4/projects/group%2Fsub%2Fapp/...`. */
+  readonly rawPath: string;
   readonly query: URLSearchParams;
   readonly body: unknown;
   readonly headers: Record<string, string>;
@@ -52,7 +54,7 @@ export function fakeGitLab(routes: readonly Route[]): FakeGitLab {
       body = init?.body;
     }
     const headers = Object.fromEntries(new Headers(init?.headers).entries());
-    const call: RecordedCall = { method, path, query: url.searchParams, body, headers };
+    const call: RecordedCall = { method, path, rawPath: url.pathname, query: url.searchParams, body, headers };
     calls.push(call);
     const key = `${method} ${path}`;
     const index = routes.findIndex(([matcher]) =>

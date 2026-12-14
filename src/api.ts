@@ -45,7 +45,10 @@ export function projectPath(path: string): string | null {
   return segments.join('/');
 }
 
-function validateHost(host: string): string {
+/** The default GitLab host when `--api-origin` is not configured. */
+export const DEFAULT_HOST = 'gitlab.com';
+
+function validateHost(host: string, hostClaim?: true): string {
   let url: URL;
   try {
     url = new URL(`https://${host}`);
@@ -54,10 +57,25 @@ function validateHost(host: string): string {
       cause,
     });
   }
-  if (url.host.toLowerCase() !== host.toLowerCase() || url.pathname !== '/' || url.username) {
+  const lower = host.toLowerCase();
+  const canonical = url.host.toLowerCase();
+  // Archon marks explicit HTTPS default-port remotes (`https://gitlab.com:443/...`) with
+  // `hostClaim: true` so the plugin keeps the requested host string while talking to `gitlab.com`.
+  const explicitHttpsDefaultPort =
+    hostClaim === true &&
+    lower === `${url.hostname.toLowerCase()}:443` &&
+    canonical === url.hostname.toLowerCase();
+  if (
+    (!explicitHttpsDefaultPort && canonical !== lower) ||
+    url.pathname !== '/' ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
     throw new GitLabError({ kind: 'invalid_request', message: 'GitLab host is not valid' }, true);
   }
-  return url.host;
+  return canonical;
 }
 
 /** Where one qualified repository lives: its REST root, its web page and its encoded project id. */
@@ -118,6 +136,12 @@ export function configuredHost(): string | undefined {
   return [...configuredOrigins.keys()][0];
 }
 
+/** The host(s) this invocation claims (`--api-origin`'s host, or `gitlab.com` by default). */
+export function claimedHosts(): readonly string[] {
+  const host = configuredHost();
+  return host ? [host] : [DEFAULT_HOST];
+}
+
 /** The relative URL root of a configured instance, such as `/gitlab`, or '' for none. */
 export function configuredRoot(host: string): string {
   const base = configuredOrigins.get(host.toLowerCase());
@@ -126,7 +150,8 @@ export function configuredRoot(host: string): string {
 
 /**
  * GitLab is reached at `https://<host>` unless `--api-origin` configured the host otherwise; the
- * API is `<base>/api/v4`.
+ * API is `<base>/api/v4`. Refuses hosts this invocation does not claim so bearer credentials are
+ * never sent to an unconfigured host.
  */
 export function location(repo: RepoRef): ProjectLocation {
   const path = projectPath(repo.path);
@@ -136,8 +161,14 @@ export function location(repo: RepoRef): ProjectLocation {
       true
     );
   }
-  const host = validateHost(repo.host);
-  const web = configuredOrigins.get(host.toLowerCase()) ?? `https://${host}`;
+  const host = validateHost(repo.host, repo.hostClaim);
+  if (!claimedHosts().some(claimed => claimed.toLowerCase() === host)) {
+    throw new GitLabError(
+      { kind: 'invalid_request', message: `GitLab plugin does not claim host ${repo.host}` },
+      true
+    );
+  }
+  const web = configuredOrigins.get(host) ?? `https://${host}`;
   return {
     api: `${web}/api/v4`,
     web,

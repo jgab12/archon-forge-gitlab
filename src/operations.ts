@@ -13,6 +13,7 @@ import {
   type PluginMetadata,
 } from '@archon/forge/operations';
 import {
+  DEFAULT_HOST,
   configuredHost,
   gitlabErrorDetail,
   parseRemote,
@@ -45,7 +46,7 @@ export const gitlabPluginMetadata = {
   name: 'gitlab',
   version: '1',
   forge: 'gitlab',
-  hosts: ['gitlab.com'],
+  hosts: [DEFAULT_HOST],
   capabilities: [
     'resolve',
     RESOLVE_SUBJECT,

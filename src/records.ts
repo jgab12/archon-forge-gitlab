@@ -112,6 +112,10 @@ export function mergeCommit(mr: GitLabMergeRequest): string | null {
   return mr.merge_commit_sha ?? mr.squash_commit_sha ?? mr.sha ?? null;
 }
 
+function repoRef(repo: RepoRef, path = repo.path): RepoRef {
+  return repo.hostClaim ? { host: repo.host, path, hostClaim: true } : { host: repo.host, path };
+}
+
 /**
  * The repository a merge request's head branch lives in. The same project for a branch MR;
  * for a fork MR, the source project, read once by id. Null when the fork is gone or unreadable,
@@ -123,7 +127,7 @@ export async function headRepo(
   repo: RepoRef,
   mr: GitLabMergeRequest
 ): Promise<RepoRef | null> {
-  if (mr.source_project_id === mr.target_project_id) return { host: repo.host, path: repo.path };
+  if (mr.source_project_id === mr.target_project_id) return repoRef(repo);
   try {
     const project = await gitlabGet(
       fetchImpl,
@@ -131,7 +135,7 @@ export async function headRepo(
       `${location(repo).api}/projects/${String(mr.source_project_id)}`,
       gitlabProjectPathSchema
     );
-    return { host: repo.host, path: project.path_with_namespace };
+    return repoRef(repo, project.path_with_namespace);
   } catch {
     // A deleted or private fork: the head repository is unknown, which the record states as null.
     return null;
@@ -147,7 +151,7 @@ export async function toPrRecord(
 ): Promise<ForgePrRecord> {
   return {
     schemaVersion: 1,
-    repo: { host: repo.host, path: repo.path },
+    repo: repoRef(repo),
     number: mr.iid,
     url: mr.web_url,
     head: mr.source_branch,
@@ -165,7 +169,7 @@ export async function toPrRecord(
 /** A GitLab issue as the contract's subject record. */
 export function issueRecord(repo: RepoRef, issue: GitLabIssue): ForgeSubjectRecord {
   return {
-    ref: { repo: { host: repo.host, path: repo.path }, number: issue.iid },
+    ref: { repo: repoRef(repo), number: issue.iid },
     kind: 'issue',
     url: issue.web_url,
     state: issue.state === 'opened' ? 'open' : 'closed',
@@ -178,7 +182,7 @@ export function issueRecord(repo: RepoRef, issue: GitLabIssue): ForgeSubjectReco
  */
 export function mergeRequestSubject(repo: RepoRef, mr: GitLabMergeRequest): ForgeSubjectRecord {
   return {
-    ref: { repo: { host: repo.host, path: repo.path }, number: mr.iid },
+    ref: { repo: repoRef(repo), number: mr.iid },
     kind: 'pr',
     url: mr.web_url,
     state: prState(mr) === 'open' ? 'open' : 'closed',

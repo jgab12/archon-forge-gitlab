@@ -1,5 +1,6 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { forgeRequestSchema, forgeResponseSchema, type ForgeResponse } from '@archon/forge/operations';
+import { clearApiOrigin, configureApiOrigin } from './api';
 import { handleGitLabOperation } from './operations';
 import { fakeGitLab, noSleep, repo, type Route } from './test-support';
 
@@ -71,7 +72,10 @@ describe('actor.self', () => {
     expect(response).toMatchObject({ ok: false, error: { kind: 'authorization', status: 401 } });
   });
 
+  afterEach(() => clearApiOrigin());
+
   test('the request is made at the repository host', async () => {
+    configureApiOrigin('https://git.example.com');
     const hosted = { host: 'git.example.com', path: 'group/app' };
     const { response, fake } = await call(
       [['GET /user', { body: { id: 9, username: 'ada' } }]],

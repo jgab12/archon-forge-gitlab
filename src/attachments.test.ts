@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import {
   forgeResponseSchema,
   type ForgeMutationRequest,
   type ForgeResponse,
   type PluginMetadata,
 } from '@archon/forge/operations';
-import { GitLabError, type Fetch } from './api';
+import { GitLabError, clearApiOrigin, configureApiOrigin, type Fetch } from './api';
 import { putAttachment } from './attachments';
 import { handleGitLabMutation, type WriteContext } from './lifecycle';
 import { matchesForgeOperationResponse } from '../vendor/forge/src/response-match';
@@ -150,7 +150,10 @@ describe('attachment.put', () => {
     expect(gitlab.writes()).toHaveLength(2);
   });
 
+  afterEach(() => clearApiOrigin());
+
   test('a self-managed instance with a port gets a link on its own origin', async () => {
+    configureApiOrigin('https://gitlab.example.com:8443');
     const digest = digestOf(PNG);
     const { ctx } = context([
       [UPLOADS, { status: 201, body: upload(`${digest}.png`) }],
