@@ -1,21 +1,39 @@
 /**
- * Runs every read operation against a real public GitLab project and checks each response
+ * Runs every read operation against a real GitLab project and checks each response
  * against the contract. Proves the response parsing matches what GitLab actually returns.
  *
- *   bun run scripts/live-read-smoke.ts [host] [project]
+ *   bun run scripts/live-read-smoke.ts [host] [project] [--api-origin=<url>]
  *
  * Defaults to gitlab.com and `gitlab-org/cli`. With GITLAB_TOKEN set it authenticates;
  * without one it sends no Authorization header, which gitlab.com accepts for public projects.
  * It never writes.
  */
 import { forgeResponseSchema, type ForgeRequest } from '@archon/forge/operations';
+import { configureApiOrigin, location } from '../src/api';
 import { handleGitLabOperation } from '../src/operations';
 
-const host = process.argv[2] ?? 'gitlab.com';
-const path = process.argv[3] ?? 'gitlab-org/cli';
+const rawArgs = process.argv.slice(2);
+const positional = rawArgs.filter(arg => !arg.startsWith('--'));
+const flags = rawArgs.filter(arg => arg.startsWith('--'));
+let origin: string | undefined;
+for (const flag of flags) {
+  if (flag.startsWith('--api-origin=')) {
+    origin = flag.slice('--api-origin='.length);
+  } else {
+    console.error(`unknown option: ${flag}`);
+    console.error('usage: bun run scripts/live-read-smoke.ts [host] [project] [--api-origin=<url>]');
+    process.exit(2);
+  }
+}
+
+const host = positional[0] ?? 'gitlab.com';
+const path = positional[1] ?? 'gitlab-org/cli';
+if (origin) configureApiOrigin(origin);
 const repo = { host, path };
+const where = location(repo);
 const token = process.env.GITLAB_TOKEN;
-const api = `https://${host}/api/v4/projects/${encodeURIComponent(path)}`;
+const api = `${where.api}/projects/${where.id}`;
+const API_TIMEOUT_MS = 30_000;
 
 const anonymousFetch: typeof fetch = Object.assign(
   async (input: string | URL | Request, init?: RequestInit) => {
@@ -28,30 +46,46 @@ const anonymousFetch: typeof fetch = Object.assign(
 const options = token ? { token } : { token: 'anonymous', fetch: anonymousFetch };
 
 async function getJson(url: string): Promise<unknown> {
-  const response = await fetch(url, token ? { headers: { authorization: `Bearer ${token}` } } : {});
-  if (!response.ok) throw new Error(`${url} -> ${response.status}`);
+  const response = await fetch(url, {
+    ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`${url} -> ${String(response.status)}`);
   return response.json();
 }
 
 const [merged] = (await getJson(`${api}/merge_requests?state=merged&per_page=1`)) as {
   iid: number;
-  sha: string;
+  sha: string | null;
+  diff_refs?: { head_sha?: string | null } | null;
   source_branch: string;
   source_project_id: number;
 }[];
 const [opened] = (await getJson(`${api}/merge_requests?state=opened&per_page=1`)) as { iid: number }[];
 const [issue] = (await getJson(`${api}/issues?state=all&per_page=1`)) as { iid: number; labels: string[] }[];
 const project = (await getJson(api)) as { default_branch: string };
+const [mergedToDefault] = opened
+  ? ([] as { iid: number }[])
+  : ((await getJson(
+      `${api}/merge_requests?state=merged&target_branch=${encodeURIComponent(project.default_branch)}&per_page=1`
+    )) as { iid: number }[]);
 // The project-wide job list needs a token even on a public project; a pipeline's job list does not.
 const [pipeline] = (await getJson(`${api}/pipelines?status=success&per_page=1`)) as { id: number }[];
 const [job] = pipeline
   ? ((await getJson(`${api}/pipelines/${String(pipeline.id)}/jobs?per_page=1`)) as { id: number; name: string }[])
   : [];
-if (!merged || !opened || !issue) throw new Error('the project needs a merged MR, an open MR and an issue');
-const source = (await getJson(`https://${host}/api/v4/projects/${String(merged.source_project_id)}`)) as {
+if (!merged || !issue) throw new Error('the project needs at least one merged MR and an issue');
+const mergedSha = merged.sha ?? merged.diff_refs?.head_sha;
+if (!mergedSha) throw new Error(`merged MR !${String(merged.iid)} has no head SHA`);
+const source = (await getJson(`${where.api}/projects/${String(merged.source_project_id)}`)) as {
   path_with_namespace: string;
 };
 const headRepo = { host, path: source.path_with_namespace };
+const mrForChecks = opened ?? mergedToDefault ?? merged;
+const mrForMergeState = opened ?? mergedToDefault;
+if (!mrForMergeState) {
+  console.log('skip     pr.merge-state: no open MR or merged MR targeting the default branch');
+}
 
 const since = new Date(Date.now() - 14 * 86_400_000).toISOString();
 const pr = (number: number) => ({ repo, number });
@@ -62,12 +96,14 @@ const requests: ForgeRequest[] = [
     op: 'pr.view',
     selector: { kind: 'head', repo, headRepo, head: merged.source_branch, state: 'any' },
   },
-  { operationId: 'pr.files', op: 'pr.files', ref: pr(opened.iid) },
+  { operationId: 'pr.files', op: 'pr.files', ref: pr(mrForChecks.iid) },
   { operationId: 'pr.threads', op: 'pr.threads', ref: pr(merged.iid) },
   { operationId: 'pr.reviews', op: 'pr.reviews', ref: pr(merged.iid) },
-  { operationId: 'pr.merge-state', op: 'pr.merge-state', ref: pr(opened.iid) },
-  { operationId: 'checks.state', op: 'checks.state', ref: pr(opened.iid) },
-  { operationId: 'checks.commit', op: 'checks.commit', repo, at: { kind: 'revision', revision: merged.sha } },
+  ...(mrForMergeState
+    ? ([{ operationId: 'pr.merge-state', op: 'pr.merge-state', ref: pr(mrForMergeState.iid) }] as ForgeRequest[])
+    : []),
+  { operationId: 'checks.state', op: 'checks.state', ref: pr(mrForChecks.iid) },
+  { operationId: 'checks.commit', op: 'checks.commit', repo, at: { kind: 'revision', revision: mergedSha } },
   { operationId: 'checks.commit-default', op: 'checks.commit', repo, at: { kind: 'default_branch' } },
   { operationId: 'workitem.view', op: 'workitem.view', ref: { repo, number: issue.iid } },
   { operationId: 'workitem.comments', op: 'workitem.comments', subject: { kind: 'issue', ref: { repo, number: issue.iid } } },
