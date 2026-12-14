@@ -88,6 +88,42 @@ describe('location', () => {
   test('refuses a host with a path', () => {
     expect(() => location({ host: 'gitlab.com/evil', path: 'group/app' })).toThrow(GitLabError);
   });
+
+  test('accepts an explicit :443 host only when hostClaim is true', () => {
+    expect(
+      location({
+        host: 'gitlab.com:443',
+        path: 'invokeinc/ai_solutions/factory',
+        hostClaim: true,
+      })
+    ).toEqual({
+      api: 'https://gitlab.com/api/v4',
+      web: 'https://gitlab.com',
+      webProject: 'https://gitlab.com/invokeinc/ai_solutions/factory',
+      id: 'invokeinc%2Fai_solutions%2Ffactory',
+      path: 'invokeinc/ai_solutions/factory',
+    });
+    expect(() =>
+      location({ host: 'gitlab.com:443', path: 'invokeinc/ai_solutions/factory' })
+    ).toThrow(GitLabError);
+    expect(() =>
+      location({
+        host: 'gitlab.com:8443',
+        path: 'invokeinc/ai_solutions/factory',
+        hostClaim: true,
+      })
+    ).toThrow(GitLabError);
+  });
+
+  test('refuses any host not claimed by this invocation', () => {
+    expect(() => location({ host: 'attacker.example', path: 'group/app' })).toThrow(
+      'does not claim host'
+    );
+    expect(() => location({ host: '127.0.0.1', path: 'group/app' })).toThrow('does not claim host');
+    expect(() =>
+      location({ host: 'attacker.example:443', path: 'group/app', hostClaim: true })
+    ).toThrow('does not claim host');
+  });
 });
 
 describe('errors', () => {
@@ -191,6 +227,27 @@ describe('--api-origin', () => {
     expect(
       parseSubjectUrl('https://code.example.test:8443/gitlab/team/app/-/merge_requests/3')
     ).toEqual({ repo, subject: { kind: 'pr', number: 3 } });
+  });
+
+  test('unclaimed hosts are refused even when --api-origin is configured', () => {
+    configureApiOrigin('https://code.example.test:8443/gitlab/');
+    expect(() => location({ host: 'gitlab.com', path: 'group/app' })).toThrow(
+      'does not claim host'
+    );
+  });
+
+  test('explicit :443 with hostClaim matches a configured HTTPS origin', () => {
+    configureApiOrigin('https://code.example.test:443/gitlab/');
+    expect(
+      location({
+        host: 'code.example.test:443',
+        path: 'invokeinc/ai_solutions/factory',
+        hostClaim: true,
+      })
+    ).toMatchObject({
+      api: 'https://code.example.test/gitlab/api/v4',
+      id: 'invokeinc%2Fai_solutions%2Ffactory',
+    });
   });
 
   test('other hosts stay on HTTPS', () => {
