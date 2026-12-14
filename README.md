@@ -101,7 +101,14 @@ argument from your own config, never from repository config.
   `verification_failed` with the observed open MR and a `leaveBehind` note so callers reconcile
   via a follow-up read (`pr.view` or `pr.merge`).
 - **Checks:** a check is a pipeline job, named `<stage> / <job>`. External commit statuses are
-  reported too. `allow_failure` jobs don't gate. Pipelines that ran in a fork project are not
+  reported too. `allow_failure` jobs don't gate. For a merge request at its current head,
+  `checks.state` evaluates GitLab's gating `head_pipeline` (branch, detached MR
+  `refs/merge-requests/:iid/head`, or merged-results `refs/merge-requests/:iid/merge`) so
+  non-gating branch pipelines, superseded MR pipelines, or other MRs sharing the commit cannot
+  disagree with GitLab's merge gate; `checks.commit` at an MR head SHA also discovers
+  merged-results pipelines when no pipeline ran directly on that SHA. Under *Pipelines must
+  succeed*, a `skipped` pipeline is reported as blocking (`red`) unless
+  `allow_merge_on_skipped_pipeline` is enabled. Pipelines that ran in a fork project are not
   read, because their jobs can't be addressed under the target project.
 - **Reviews:** `pr.review.submit` posts a summary note, or draft notes plus a bulk publish when
   there are inline comments. GitLab approvals and reviewer states (`requested_changes`,

@@ -7,15 +7,20 @@
  * `commit_status` unit. A unit's name is `<stage> / <job name>`: job names are unique within a
  * pipeline, the stage tells an agent where in the pipeline it sits.
  *
- * Which pipelines are relevant. A commit's checks are the pipelines of the repository's own
- * project at that commit, the newest one per ref (so a pipeline run again on the same ref
- * replaces the older run, and a branch pipeline and a merge request pipeline both count), minus
- * child pipelines, whose result reaches the parent through its trigger job. For a merge request's
- * head, its `head_pipeline` is added when listing by commit would miss it: a merged-results
- * pipeline runs on a synthetic merge commit, not on the head. A pipeline that ran in a fork
- * project belongs to the fork, so its job ids cannot be addressed under `repo` by `checks.logs`
- * or `checks.rerun`; it is not read, and a project that requires successful pipelines then
- * reports the required pipeline as not reported yet rather than green.
+ * Which pipelines are relevant. For a merge request at its current head (`checks.state`), GitLab
+ * gates the merge exclusively on `mr.head_pipeline` — whether that is a branch pipeline, a
+ * detached merge request pipeline (`refs/merge-requests/:iid/head`), or a merged-results pipeline
+ * (`refs/merge-requests/:iid/merge`, which runs on a synthetic merge commit rather than the MR
+ * head). When `head_pipeline` belongs to this project and matches the current head, it is used
+ * directly so non-gating branch pipelines, superseded MR pipelines, or other MRs sharing the same
+ * commit cannot disagree with GitLab's merge gate. When `head_pipeline` is absent, stale (a
+ * non-merged-results pipeline from an earlier commit), or from a fork, the plugin falls back to
+ * listing the commit's pipelines (newest per ref, excluding child pipelines and other MRs' refs).
+ * A pipeline that ran in a fork project belongs to the fork, so its job ids cannot be addressed
+ * under `repo` by `checks.logs` or `checks.rerun`; it is not read, and a project that requires
+ * successful pipelines then reports the required pipeline as not reported yet rather than green.
+ * For `checks.commit` at a revision with no pipelines on that SHA directly, the plugin also checks
+ * for open merge requests at that head whose `head_pipeline` is a merged-results pipeline.
  *
  * Status mapping (see `classifyStatus`). `allow_failure` decides whether a failure gates, as it
  * does for GitLab's own pipeline status: a failed job that may fail is `neutral` (green), and an
@@ -25,7 +30,8 @@
  * What is required. GitLab has no list of required contexts. When the project allows merging
  * only if the pipeline succeeds (`only_allow_merge_if_pipeline_succeeds`), the required units are
  * the units that block the pipeline, those without `allow_failure`, and a pipeline that has not
- * been created yet is a pending `expected` unit. Otherwise nothing is required. When the setting
+ * been created yet is a pending `expected` unit; a `skipped` pipeline also blocks merging unless
+ * `allow_merge_on_skipped_pipeline` is true. Otherwise nothing is required. When the setting
  * cannot be read, `required` is null with the reason, so nothing settles on a guess. External
  * status checks (a Premium merge request feature) are not read.
  */
@@ -105,6 +111,14 @@ type CommitStatus = z.infer<typeof commitStatusSchema>;
 const projectSchema = z.looseObject({
   default_branch: z.string().nullable().optional(),
   only_allow_merge_if_pipeline_succeeds: z.boolean().optional(),
+  allow_merge_on_skipped_pipeline: z.boolean().nullable().optional(),
+});
+const commitMergeRequestSchema = z.looseObject({
+  iid: z.number().int().positive(),
+  project_id: z.number().int(),
+  state: z.string(),
+  sha: z.string().nullable().optional(),
+  diff_refs: z.looseObject({ head_sha: z.string().nullable() }).nullable().optional(),
 });
 const branchSchema = z.looseObject({
   name: z.string().min(1),
@@ -211,6 +225,8 @@ interface CommitChecks {
   readonly blocking: CheckObservation[];
   /** How many relevant pipelines were read. */
   readonly pipelines: number;
+  /** Relevant pipelines whose overall status is `skipped` and had no red unit. */
+  readonly skippedPipelineIds: number[];
 }
 
 /** Every run of every job of a pipeline, retried ones included. */
@@ -378,6 +394,42 @@ async function readPipelineEntries(
   return entries;
 }
 
+const MR_PIPELINE_REF = /^refs\/merge-requests\/(\d+)\/(head|merge|train)$/;
+
+/**
+ * Whether `ref` is a merged-results or merge-train ref for merge request `mrIid`.
+ * Such pipelines run on a synthetic merge commit whose SHA differs from the MR head SHA.
+ */
+function isMergedResultsRef(ref: string, mrIid: number): boolean {
+  const match = MR_PIPELINE_REF.exec(ref);
+  return match !== null && Number(match[1]) === mrIid && (match[2] === 'merge' || match[2] === 'train');
+}
+
+/** Whether `ref` belongs to a different merge request than `mrIid`. */
+function isOtherMergeRequestRef(ref: string, mrIid: number): boolean {
+  const match = MR_PIPELINE_REF.exec(ref);
+  return match !== null && Number(match[1]) !== mrIid;
+}
+
+/**
+ * Whether `pipeline` is a valid, non-stale gating head pipeline for merge request `mrIid`
+ * at `revision` in `projectId`.
+ *
+ * Fork pipelines (`project_id !== projectId`) and child pipelines (`source === 'parent_pipeline'`)
+ * are excluded. Non-merged-results pipelines (branch or detached MR pipelines) must match
+ * `revision` so an outdated `head_pipeline` from before a push cannot mask the new commit.
+ */
+function isCurrentHeadPipeline(
+  pipeline: Pipeline,
+  projectId: number,
+  revision: string,
+  mrIid: number
+): boolean {
+  if (pipeline.project_id !== projectId) return false;
+  if (pipeline.source === 'parent_pipeline') return false;
+  return pipeline.sha === revision || isMergedResultsRef(pipeline.ref, mrIid);
+}
+
 /** The newest pipeline of each ref, without child pipelines, oldest first. */
 function currentPipelines(candidates: readonly Pipeline[]): Pipeline[] {
   const newest = new Map<string, Pipeline>();
@@ -389,30 +441,79 @@ function currentPipelines(candidates: readonly Pipeline[]): Pipeline[] {
   return [...newest.values()].sort((a, b) => a.id - b.id);
 }
 
+interface MergeRequestHeadContext {
+  readonly mrIid: number;
+  readonly projectId: number;
+  readonly headPipeline: Pipeline | null;
+}
+
 /**
- * The pipelines whose jobs are the checks at `revision`: those GitLab lists for the commit, and
- * `headPipeline` (a merge request's own head pipeline) when it belongs to this project.
+ * The pipelines whose jobs are the checks at `revision`.
+ *
+ * For a merge request at its current head (`mrContext !== null`), GitLab gates the merge
+ * exclusively on `mr.head_pipeline` (branch, detached MR `refs/merge-requests/:iid/head`, or
+ * merged-results `refs/merge-requests/:iid/merge`). When `head_pipeline` belongs to this project
+ * and matches `revision`, it is used directly so non-gating branch pipelines, older MR pipelines,
+ * or pipelines of other MRs on the same commit cannot disagree with GitLab's merge gate.
+ * Otherwise, falls back to listing `/pipelines?sha=<revision>` without child pipelines or other
+ * MRs' refs.
  */
 async function readRelevantPipelines(
   fetchImpl: Fetch,
   token: string,
   repo: RepoRef,
   revision: string,
-  head: { pipeline: Pipeline; projectId: number } | null
+  mrContext: MergeRequestHeadContext | null
 ): Promise<Pipeline[]> {
+  if (
+    mrContext?.headPipeline &&
+    isCurrentHeadPipeline(mrContext.headPipeline, mrContext.projectId, revision, mrContext.mrIid)
+  ) {
+    return [mrContext.headPipeline];
+  }
   const listed = await gitlabPages(
     fetchImpl,
     token,
     projectUrl(repo, `/pipelines?sha=${encodeURIComponent(revision)}&order_by=id&sort=desc`),
     value => z.array(pipelineSchema).parse(value)
   );
-  const extra =
-    head &&
-    head.pipeline.project_id === head.projectId &&
-    !listed.some(pipeline => pipeline.id === head.pipeline.id)
-      ? [head.pipeline]
-      : [];
-  return currentPipelines([...listed, ...extra]);
+  const filtered = mrContext
+    ? listed.filter(pipeline => !isOtherMergeRequestRef(pipeline.ref, mrContext.mrIid))
+    : listed;
+  return currentPipelines(filtered);
+}
+
+/** Build a `CommitChecks` snapshot from an already-selected set of pipelines. */
+async function readPipelinesChecks(
+  fetchImpl: Fetch,
+  token: string,
+  repo: RepoRef,
+  pipelines: readonly Pipeline[]
+): Promise<CommitChecks> {
+  const perPipeline = await Promise.all(
+    pipelines.map(async pipeline => ({
+      pipeline,
+      entries: await readPipelineEntries(fetchImpl, token, repo, pipeline),
+    }))
+  );
+  const entries = perPipeline.flatMap(item => item.entries);
+  const skippedPipelineIds = perPipeline
+    .filter(
+      ({ pipeline, entries: pipelineEntries }) =>
+        pipeline.status === 'skipped' && !pipelineEntries.some(entry => entry.unit.state === 'red')
+    )
+    .map(({ pipeline }) => pipeline.id);
+  const units = entries.map(entry => entry.unit);
+  return {
+    units,
+    summary: summarizeChecks(units),
+    // A job that waits for a person to start it is the one explicit approval GitLab has.
+    approvalPending: units.some(unit => unit.result === 'action_required'),
+    runsPending: pipelines.some(pipeline => !SETTLED_PIPELINE_STATUSES.has(pipeline.status)),
+    blocking: entries.filter(entry => entry.blocking).map(entry => entry.unit),
+    pipelines: pipelines.length,
+    skippedPipelineIds,
+  };
 }
 
 /**
@@ -424,24 +525,67 @@ async function readCommitChecks(
   token: string,
   repo: RepoRef,
   revision: string,
-  head: { pipeline: Pipeline; projectId: number } | null
+  mrContext: MergeRequestHeadContext | null
 ): Promise<CommitChecks> {
-  const pipelines = await readRelevantPipelines(fetchImpl, token, repo, revision, head);
-  const entries = (
-    await Promise.all(
-      pipelines.map(pipeline => readPipelineEntries(fetchImpl, token, repo, pipeline))
+  const pipelines = await readRelevantPipelines(fetchImpl, token, repo, revision, mrContext);
+  return readPipelinesChecks(fetchImpl, token, repo, pipelines);
+}
+
+/** Maximum MRs inspected when `checks.commit` falls back to merged-results pipelines. */
+const MAX_COMMIT_MRS = 5;
+
+/**
+ * For `checks.commit` at an MR head SHA when a project uses only merged-results pipelines,
+ * `/pipelines?sha=<head>` is empty because the pipeline ran on a synthetic merge commit.
+ * Look up MRs containing this commit whose head is `revision` and read their merged-results
+ * `head_pipeline`s.
+ */
+async function readMergedResultsPipelinesForCommit(
+  fetchImpl: Fetch,
+  token: string,
+  repo: RepoRef,
+  revision: string
+): Promise<Pipeline[]> {
+  let mrs: z.infer<typeof commitMergeRequestSchema>[];
+  try {
+    mrs = await gitlabPages(
+      fetchImpl,
+      token,
+      projectUrl(repo, `/repository/commits/${encodeURIComponent(revision)}/merge_requests`),
+      value => z.array(commitMergeRequestSchema).parse(value)
+    );
+  } catch (cause) {
+    if (cause instanceof GitLabError && cause.detail.kind === 'not_found') return [];
+    throw cause;
+  }
+  const atHead = mrs.filter(mr => (mr.sha ?? mr.diff_refs?.head_sha ?? null) === revision);
+  const openAtHead = atHead.filter(mr => mr.state === 'opened');
+  const candidates = (openAtHead.length > 0 ? openAtHead : atHead).slice(0, MAX_COMMIT_MRS);
+  if (candidates.length === 0) return [];
+  const fullMrs = await Promise.all(
+    candidates.map(candidate =>
+      gitlabGet(
+        fetchImpl,
+        token,
+        projectUrl(repo, `/merge_requests/${String(candidate.iid)}`),
+        mergeRequestSchema
+      )
     )
-  ).flat();
-  const units = entries.map(entry => entry.unit);
-  return {
-    units,
-    summary: summarizeChecks(units),
-    // A job that waits for a person to start it is the one explicit approval GitLab has.
-    approvalPending: units.some(unit => unit.result === 'action_required'),
-    runsPending: pipelines.some(pipeline => !SETTLED_PIPELINE_STATUSES.has(pipeline.status)),
-    blocking: entries.filter(entry => entry.blocking).map(entry => entry.unit),
-    pipelines: pipelines.length,
-  };
+  );
+  const mergedResults: Pipeline[] = [];
+  for (const [index, fullMr] of fullMrs.entries()) {
+    const mrIid = candidates[index]?.iid;
+    if (
+      mrIid !== undefined &&
+      fullMr.head_pipeline &&
+      fullMr.head_pipeline.project_id === fullMr.project_id &&
+      fullMr.head_pipeline.source !== 'parent_pipeline' &&
+      isMergedResultsRef(fullMr.head_pipeline.ref, mrIid)
+    ) {
+      mergedResults.push(fullMr.head_pipeline);
+    }
+  }
+  return currentPipelines(mergedResults);
 }
 
 // ---- What the project requires ----
@@ -454,7 +598,7 @@ async function readCommitChecks(
 const POLICY_READ_TIMEOUT_MS = 10_000;
 
 type Policy =
-  | { pipelineMustSucceed: boolean; reason: null }
+  | { pipelineMustSucceed: boolean; allowSkipped: boolean; reason: null }
   | { pipelineMustSucceed: null; reason: string };
 
 /** Whether the project merges only successful pipelines, or why that is unknown. */
@@ -475,7 +619,11 @@ export async function readPolicy(
         reason: 'GitLab did not report whether merging requires a successful pipeline',
       };
     }
-    return { pipelineMustSucceed: setting, reason: null };
+    return {
+      pipelineMustSucceed: setting,
+      allowSkipped: project.allow_merge_on_skipped_pipeline === true,
+      reason: null,
+    };
   } catch (cause) {
     // gitlabSend reports an aborted request as a failed one; name the deadline instead.
     if (deadline.aborted) {
@@ -497,10 +645,14 @@ const EXPECTED_PIPELINE: CheckObservation = {
   state: 'pending',
 };
 
-function requiredSet(policy: Policy, checks: CommitChecks): ChecksObservation['required'] {
+function requiredSet(
+  policy: Policy,
+  pipelines: number,
+  blocking: readonly CheckObservation[]
+): ChecksObservation['required'] {
   if (policy.pipelineMustSucceed === null) return null;
   if (!policy.pipelineMustSucceed) return { units: [], summary: summarizeChecks([]) };
-  const units = checks.pipelines === 0 ? [EXPECTED_PIPELINE] : checks.blocking;
+  const units = pipelines === 0 ? [EXPECTED_PIPELINE] : [...blocking];
   return { units, summary: summarizeChecks(units) };
 }
 
@@ -523,14 +675,36 @@ export async function handleGitLabChecksState(
   if (!revision) {
     return fail(`Merge request ${String(request.ref.number)} has no head commit`);
   }
-  const headPipeline =
-    revision === head && mr.head_pipeline
-      ? { pipeline: mr.head_pipeline, projectId: mr.project_id }
+  const mrContext: MergeRequestHeadContext | null =
+    revision === head
+      ? {
+          mrIid: request.ref.number,
+          projectId: mr.project_id,
+          headPipeline: mr.head_pipeline ?? null,
+        }
       : null;
   const [checks, policy] = await Promise.all([
-    readCommitChecks(fetchImpl, token, repo, revision, headPipeline),
+    readCommitChecks(fetchImpl, token, repo, revision, mrContext),
     readPolicy(fetchImpl, token, repo),
   ]);
+  // When "Pipelines must succeed" is enabled and skipped pipelines are not allowed to merge
+  // (GitLab's default), a skipped pipeline blocks merging and must never read as green.
+  const skippedBlockers: CheckObservation[] =
+    policy.pipelineMustSucceed === true && !policy.allowSkipped
+      ? checks.skippedPipelineIds.map(id => ({
+          unit: { kind: 'check', id: pipelineUnitId(id), name: 'pipeline' },
+          nativeState: 'skipped',
+          phase: 'completed',
+          nativeResult: 'skipped',
+          result: 'failure',
+          state: 'red',
+          rerun: null,
+        }))
+      : [];
+  const units = skippedBlockers.length > 0 ? [...checks.units, ...skippedBlockers] : checks.units;
+  const blocking =
+    skippedBlockers.length > 0 ? [...checks.blocking, ...skippedBlockers] : checks.blocking;
+  const summary = skippedBlockers.length > 0 ? summarizeChecks(units) : checks.summary;
   return {
     operationId: request.operationId,
     ok: true,
@@ -539,11 +713,11 @@ export async function handleGitLabChecksState(
       value: {
         ref: request.ref,
         revision,
-        units: checks.units,
-        summary: checks.summary,
+        units,
+        summary,
         approvalPending: checks.approvalPending,
         runsPending: checks.runsPending,
-        required: requiredSet(policy, checks),
+        required: requiredSet(policy, checks.pipelines, blocking),
         requiredUnknownReason: policy.reason,
       },
     },
@@ -581,7 +755,18 @@ export async function handleGitLabChecksCommit(
       message: `${request.repo.path} reports no default branch`,
     });
   }
-  const checks = await readCommitChecks(fetchImpl, token, request.repo, at.revision, null);
+  let checks = await readCommitChecks(fetchImpl, token, request.repo, at.revision, null);
+  if (request.at.kind === 'revision' && checks.pipelines === 0) {
+    const mergedResults = await readMergedResultsPipelinesForCommit(
+      fetchImpl,
+      token,
+      request.repo,
+      at.revision
+    );
+    if (mergedResults.length > 0) {
+      checks = await readPipelinesChecks(fetchImpl, token, request.repo, mergedResults);
+    }
+  }
   return {
     operationId: request.operationId,
     ok: true,
@@ -893,7 +1078,8 @@ export async function handleGitLabChecksRerun(
       revision: request.revision,
       sleep,
       headPipelineId:
-        mr.head_pipeline && mr.head_pipeline.project_id === mr.project_id
+        mr.head_pipeline &&
+        isCurrentHeadPipeline(mr.head_pipeline, mr.project_id, request.revision, request.ref.number)
           ? mr.head_pipeline.id
           : null,
       readBackWaits: READ_BACK_WAITS_MS.values(),
