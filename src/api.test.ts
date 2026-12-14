@@ -140,6 +140,61 @@ describe('errors', () => {
     await gitlabRequest(gitlab.fetch, 'secret', 'https://gitlab.com/api/v4/x');
     expect(gitlab.calls[0]?.headers.authorization).toBe('Bearer secret');
   });
+
+  test('sets redirect: manual and attaches a default AbortSignal on every call', async () => {
+    let seenInit: RequestInit | undefined;
+    const capture = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      seenInit = init;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    await gitlabRequest(capture, 'secret', 'https://gitlab.com/api/v4/x');
+    expect(seenInit?.redirect).toBe('manual');
+    expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  test('preserves a caller-supplied AbortSignal', async () => {
+    const controller = new AbortController();
+    let seenSignal: AbortSignal | null | undefined;
+    const capture = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      seenSignal = init?.signal;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    await gitlabRequest(capture, 'secret', 'https://gitlab.com/api/v4/x', {
+      signal: controller.signal,
+    });
+    expect(seenSignal).toBe(controller.signal);
+  });
+
+  test('rejects 3xx redirects without following or leaking Location headers', async () => {
+    const gitlab = fakeGitLab([
+      [
+        'GET /x',
+        {
+          status: 302,
+          headers: { location: 'https://evil.example/steal?token=secret-query' },
+          body: { message: 'Found' },
+        },
+      ],
+    ]);
+    const error: unknown = await gitlabRequest(
+      gitlab.fetch,
+      't',
+      'https://gitlab.com/api/v4/x'
+    ).catch((e: unknown) => e);
+    if (!(error instanceof GitLabError)) throw new Error('expected a GitLabError');
+    expect(error.detail.kind).toBe('forge_error');
+    expect(error.detail.status).toBe(302);
+    expect(error.definitiveRefusal).toBe(false);
+    expect(error.message).toContain('HTTP 302 redirect');
+    expect(error.message).not.toContain('evil.example');
+    expect(error.message).not.toContain('secret-query');
+  });
 });
 
 describe('pagination', () => {

@@ -159,6 +159,12 @@ function headerRecord(headers: RequestInit['headers']): Record<string, string> {
   return { ...(headers ?? {}) } as Record<string, string>;
 }
 
+/**
+ * Per-request timeout when the caller provides no `AbortSignal`. Stays well inside Archon's
+ * 30 s host plugin budget so a hung GitLab call returns a structured error instead of a SIGKILL.
+ */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+
 /** One authenticated GitLab API call, answered with any status or lost in transit. */
 export async function gitlabSend(
   fetchImpl: Fetch,
@@ -167,9 +173,13 @@ export async function gitlabSend(
   init: RequestInit = {}
 ): Promise<Response> {
   const isForm = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  const ownTimeout = init.signal === undefined;
+  const signal = init.signal ?? AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS);
   try {
     return await fetchImpl(url, {
       ...init,
+      redirect: init.redirect ?? 'manual',
+      signal,
       headers: {
         accept: 'application/json',
         // GitLab accepts personal, project and group access tokens and OAuth tokens as Bearer.
@@ -180,9 +190,15 @@ export async function gitlabSend(
       },
     });
   } catch (cause) {
-    throw new GitLabError({ kind: 'unavailable', message: 'GitLab API request failed' }, false, {
-      cause,
-    });
+    const timedOut = ownTimeout && signal.aborted;
+    throw new GitLabError(
+      {
+        kind: 'unavailable',
+        message: timedOut ? 'GitLab API request timed out' : 'GitLab API request failed',
+      },
+      false,
+      { cause }
+    );
   }
 }
 
@@ -429,6 +445,17 @@ function responseKind(response: Response): ForgeError['kind'] {
  * operator sees why GitLab refused. It is shown, never parsed to choose behavior.
  */
 export async function gitlabResponseError(response: Response): Promise<GitLabError> {
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel();
+    return new GitLabError(
+      {
+        kind: 'forge_error',
+        message: `GitLab API returned unexpected HTTP ${String(response.status)} redirect (redirects are not followed)`,
+        status: response.status,
+      },
+      false
+    );
+  }
   let reason = '';
   try {
     const text = (await response.text()).slice(0, 2000);
