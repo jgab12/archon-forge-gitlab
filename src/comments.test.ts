@@ -149,8 +149,30 @@ describe('helpers', () => {
     expect(quickActionLine('hello\n/approve')).toBe(2);
     expect(quickActionLine('/close')).toBe(1);
     expect(quickActionLine('```\n/approve\n```\nfine')).toBeNull();
+    expect(quickActionLine('~~~\n/merge\n~~~\nfine')).toBeNull();
     expect(quickActionLine('see /approve inline\n 1 / 2\n//comment\n/')).toBeNull();
     expect(quickActionLine('<!-- m -->\nsome prose')).toBeNull();
+  });
+
+  test('quickActionLine blocks CommonMark fence desynchronization bypasses', () => {
+    // 1. 1-3 leading spaces before an opening fence must open the fence so closing it does not invert state.
+    expect(quickActionLine(' ```\ncode\n```\n/merge')).toBe(4);
+    expect(quickActionLine('   ~~~\ncode\n~~~\n/close')).toBe(4);
+    // 2. Mismatched fence characters (``` containing ~~~) must not close a backtick fence.
+    expect(quickActionLine('```\n~~~\n```\n/merge')).toBe(4);
+    expect(quickActionLine('~~~\n```\n~~~\n/approve')).toBe(4);
+    // 3. A closing fence with an info string does not close the block in CommonMark.
+    expect(quickActionLine('```\n```text\n```\n/close')).toBe(4);
+    // 4. A shorter fence inside a longer fence does not close the outer block.
+    expect(quickActionLine('````\n```\n````\n/merge')).toBe(4);
+    // 5. Backtick in a backtick info string is inline code, not an opening fence.
+    expect(quickActionLine('```foo`bar\n/label ~p0')).toBe(2);
+    // 6. CRLF endings and leading whitespace before a quick action.
+    expect(quickActionLine(' ```\r\ncode\r\n```\r\n/merge')).toBe(4);
+    expect(quickActionLine('hello\n  /merge')).toBe(2);
+    // 7. Quick action inside a valid indented or longer fence is still allowed.
+    expect(quickActionLine(' ```\n/merge\n ```\nfine')).toBeNull();
+    expect(quickActionLine('````\n```\n/merge\n````\nfine')).toBeNull();
   });
 });
 

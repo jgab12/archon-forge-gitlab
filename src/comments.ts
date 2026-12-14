@@ -108,19 +108,34 @@ export function recordedDigest(requested: string, saved: string): string {
  * The 1-based number of the first line GitLab would run as a quick action when it saves the
  * body, or null. GitLab executes and strips such a line (`/approve`, `/close`, `/assign`...)
  * from every note, reply and draft it is sent, so a body that carries one can change the
- * item instead of commenting on it. A line inside a fenced code block is left alone by
- * GitLab; any other line starting with `/` and a letter is refused here, whether or not
- * GitLab knows the command, so no list of commands has to be kept in step with GitLab.
+ * item instead of commenting on it. A line inside a CommonMark fenced code block is left
+ * alone by GitLab; any other line starting with `/` and a letter (including with leading
+ * whitespace) is refused here, whether or not GitLab knows the command, so no list of
+ * commands has to be kept in step with GitLab.
  */
 export function quickActionLine(body: string): number | null {
-  let fenced = false;
-  const lines = body.split('\n');
+  let fence: { char: '`' | '~'; length: number } | null = null;
+  const lines = body.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
   for (const [index, line] of lines.entries()) {
-    if (line.startsWith('```') || line.startsWith('~~~')) {
-      fenced = !fenced;
-      continue;
+    if (fence === null) {
+      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open?.[1]) {
+        const marker = open[1];
+        const info = open[2] ?? '';
+        const char = marker[0] as '`' | '~';
+        // CommonMark §4.5: backtick fence info strings may not contain backticks.
+        if (char === '~' || !info.includes('`')) {
+          fence = { char, length: marker.length };
+          continue;
+        }
+      }
+      if (/^\s*\/[A-Za-z]/.test(line)) return index + 1;
+    } else {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close?.[1] && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+      }
     }
-    if (!fenced && /^\/[A-Za-z]/.test(line)) return index + 1;
   }
   return null;
 }
