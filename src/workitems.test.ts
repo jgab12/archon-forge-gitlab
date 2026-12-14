@@ -920,14 +920,214 @@ describe('workitem.close', () => {
     expect(w.fake.writes()).toHaveLength(0);
   });
 
-  test('not_planned is unsupported, open or closed, and reads nothing', async () => {
+  test('closes an open issue as not_planned using an existing not-planned label untouched', async () => {
     const w = world();
+    w.labels.push(labelJson('not-planned', { color: '#123456', description: 'operator custom' }));
+    w.issues.set(7, issueJson({ labels: ['bug'] }));
+    const value = resultOf(await run(w, 'workitem.close', close('not_planned')), 'workitem.close');
+    expect(value).toMatchObject({
+      changed: true,
+      reason: 'not_planned',
+      workitem: { ref, kind: 'issue', state: 'closed' },
+    });
+    expect(w.fake.writes()).toHaveLength(1);
+    expect(w.fake.writes()[0]).toMatchObject({
+      method: 'PUT',
+      path: `${P}/issues/7`,
+      body: { state_event: 'close', add_labels: 'not-planned' },
+    });
+    expect(w.issues.get(7)?.labels).toEqual(['bug', 'not-planned']);
+    expect(w.labels.find(l => l.name === 'not-planned')).toMatchObject({
+      color: '#123456',
+      description: 'operator custom',
+    });
+  });
+
+  test('closes an open issue as not_planned and creates the not-planned label if missing', async () => {
+    const w = world();
+    const value = resultOf(await run(w, 'workitem.close', close('not_planned')), 'workitem.close');
+    expect(value).toMatchObject({
+      changed: true,
+      reason: 'not_planned',
+      workitem: { ref, kind: 'issue', state: 'closed' },
+    });
+    expect(w.fake.writes().map(call => `${call.method} ${call.path}`)).toEqual([
+      `POST ${P}/labels`,
+      `PUT ${P}/issues/7`,
+    ]);
+    expect(w.fake.writes()[0]?.body).toEqual({
+      name: 'not-planned',
+      color: '#6e7781',
+      description: 'Issue closed as not planned',
+    });
+    expect(w.fake.writes()[1]?.body).toEqual({
+      state_event: 'close',
+      add_labels: 'not-planned',
+    });
+    expect(w.issues.get(7)?.labels).toEqual(['not-planned']);
+    expect(w.issues.get(7)?.state).toBe('closed');
+  });
+
+  test('re-running workitem.close with not_planned is idempotent and writes nothing', async () => {
+    const w = world();
+    const first = resultOf(await run(w, 'workitem.close', close('not_planned')), 'workitem.close');
+    expect(first).toMatchObject({ changed: true, reason: 'not_planned', workitem: { state: 'closed' } });
+    const writesAfterFirst = w.fake.writes().length;
+    const callsAfterFirst = w.fake.calls.length;
+
+    const second = resultOf(await run(w, 'workitem.close', close('not_planned')), 'workitem.close');
+    expect(second).toMatchObject({ changed: false, reason: 'not_planned', workitem: { state: 'closed' } });
+    expect(w.fake.writes()).toHaveLength(writesAfterFirst);
+    // Only the single GET /issues/7 read; no label lookup or write needed.
+    expect(w.fake.calls.slice(callsAfterFirst).map(c => `${c.method} ${c.path}`)).toEqual([
+      `GET ${P}/issues/7`,
+    ]);
+  });
+
+  test('an issue already closed as completed refuses not_planned without creating the label', async () => {
+    const w = world();
+    w.issues.set(7, issueJson({ state: 'closed' }));
     expect(await run(w, 'workitem.close', close('not_planned'))).toMatchObject({
       ok: false,
-      error: { kind: 'unsupported_op' },
+      error: { kind: 'conflict' },
       mutation: { outcome: 'refused' },
     });
-    expect(w.fake.calls).toHaveLength(0);
+    expect(w.fake.writes()).toHaveLength(0);
+    expect(w.labels.some(l => l.name === 'not-planned')).toBe(false);
+  });
+
+  test('an issue already closed as not_planned refuses completed and duplicate', async () => {
+    const w = world();
+    w.issues.set(7, issueJson({ state: 'closed', labels: ['not-planned'] }));
+    for (const reason of ['completed', 'duplicate'] as const) {
+      expect(await run(w, 'workitem.close', close(reason))).toMatchObject({
+        ok: false,
+        error: { kind: 'conflict' },
+        mutation: { outcome: 'refused' },
+      });
+    }
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  test('an issue closed as a duplicate refuses not_planned even if it also carries not-planned', async () => {
+    const w = world();
+    w.issues.set(
+      7,
+      issueJson({
+        state: 'closed',
+        labels: ['not-planned'],
+        _links: { closed_as_duplicate_of: 'https://gitlab.com/api/v4/projects/5/issues/3' },
+      })
+    );
+    expect(await run(w, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: { outcome: 'refused' },
+    });
+    expect(w.fake.writes()).toHaveLength(0);
+  });
+
+  test('closing a reopened issue that still carries not-planned as completed strips the label', async () => {
+    const w = world();
+    w.issues.set(7, issueJson({ state: 'opened', labels: ['bug', 'not-planned'] }));
+    const value = resultOf(await run(w, 'workitem.close', close('completed')), 'workitem.close');
+    expect(value).toMatchObject({ changed: true, reason: 'completed', workitem: { state: 'closed' } });
+    expect(w.fake.writes()).toHaveLength(1);
+    expect(w.fake.writes()[0]?.body).toEqual({
+      state_event: 'close',
+      remove_labels: 'not-planned',
+    });
+    expect(w.issues.get(7)?.labels).toEqual(['bug']);
+  });
+
+  test('a 409 race creating not-planned recovers when the label is now present, and refuses otherwise', async () => {
+    const raced = world('ok', [
+      [`POST ${P}/labels`, { status: 409, body: { message: 'Label already exists' } }],
+      [
+        `GET ${P}/labels`,
+        [{ body: [] }, { body: [labelJson('not-planned')] }],
+      ],
+    ]);
+    const ok = resultOf(await run(raced, 'workitem.close', close('not_planned')), 'workitem.close');
+    expect(ok).toMatchObject({ changed: true, reason: 'not_planned', workitem: { state: 'closed' } });
+
+    const stillMissing = world('ok', [
+      [`POST ${P}/labels`, { status: 409, body: { message: 'Label already exists' } }],
+      [`GET ${P}/labels`, { body: [] }],
+    ]);
+    expect(await run(stillMissing, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: { outcome: 'refused' },
+    });
+    expect(stillMissing.fake.writes().filter(c => c.method === 'PUT')).toHaveLength(0);
+  });
+
+  test('a 403 creating the missing not-planned label is a refusal and leaves the issue open', async () => {
+    const w = world('ok', [
+      [`POST ${P}/labels`, { status: 403, body: { message: '403 Forbidden' } }],
+    ]);
+    expect(await run(w, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      error: { kind: 'authorization' },
+      mutation: { outcome: 'refused' },
+    });
+    expect(w.fake.writes().map(c => `${c.method} ${c.path}`)).toEqual([`POST ${P}/labels`]);
+    expect(w.issues.get(7)?.state).toBe('opened');
+  });
+
+  test('if creating not-planned succeeds and the issue close then fails, reports verification_failed or outcome_unknown', async () => {
+    const refusedClose = world('ok', [
+      [`PUT ${P}/issues/7`, { status: 403, body: { message: '403 Forbidden' } }],
+    ]);
+    expect(await run(refusedClose, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      error: { kind: 'authorization' },
+      mutation: { outcome: 'verification_failed', workitem: { state: 'open' } },
+    });
+
+    const lostClose = world('ok', [
+      [
+        `PUT ${P}/issues/7`,
+        () => {
+          throw new Error('connection lost');
+        },
+      ],
+    ]);
+    expect(await run(lostClose, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      error: { kind: 'unavailable' },
+      mutation: { outcome: 'outcome_unknown' },
+    });
+  });
+
+  test('not_planned read-back missing either closed state or not-planned label is a verification failure', async () => {
+    const closedWithoutLabel = world('ok', [
+      [
+        `GET ${P}/issues/7`,
+        [{ body: issueJson({ state: 'opened' }) }, { body: issueJson({ state: 'closed', labels: [] }) }],
+      ],
+    ]);
+    closedWithoutLabel.labels.push(labelJson('not-planned'));
+    expect(await run(closedWithoutLabel, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      mutation: { outcome: 'verification_failed', workitem: { state: 'closed' } },
+    });
+
+    const openWithLabel = world('ok', [
+      [
+        `GET ${P}/issues/7`,
+        [
+          { body: issueJson({ state: 'opened' }) },
+          { body: issueJson({ state: 'opened', labels: ['not-planned'] }) },
+        ],
+      ],
+    ]);
+    openWithLabel.labels.push(labelJson('not-planned'));
+    expect(await run(openWithLabel, 'workitem.close', close('not_planned'))).toMatchObject({
+      ok: false,
+      mutation: { outcome: 'verification_failed', workitem: { state: 'open' } },
+    });
   });
 
   test('every refusal passes the host check on its evidence', async () => {
@@ -936,8 +1136,13 @@ describe('workitem.close', () => {
       7,
       issueJson({ state: 'closed', _links: { closed_as_duplicate_of: 'https://gitlab.com/x' } })
     );
+    const closedCompleted = world();
+    closedCompleted.issues.set(7, issueJson({ state: 'closed' }));
+    const closedNotPlanned = world();
+    closedNotPlanned.issues.set(7, issueJson({ state: 'closed', labels: ['not-planned'] }));
     for (const [w, reason] of [
-      [world(), 'not_planned'],
+      [closedCompleted, 'not_planned'],
+      [closedNotPlanned, 'completed'],
       [world(), 'duplicate'],
       [closedDuplicate, 'completed'],
     ] as const) {
@@ -1033,7 +1238,7 @@ describe('workitem.edit-body', () => {
 
 describe('conformance', () => {
   const issueSubject = { kind: 'issue', ref };
-  const cases: { name: string; fields: Json; seed?: (w: ReturnType<typeof world>) => void }[] = [
+  const cases: { name: string; label?: string; fields: Json; seed?: (w: ReturnType<typeof world>) => void }[] = [
     { name: 'workitem.create', fields: { repo, title: 'T', body: `${marker}\nB`, marker } },
     { name: 'workitem.labels.set', fields: { ref, labels: ['bug'] } },
     { name: 'workitem.label.add', fields: { subject: issueSubject, name: 'bug' } },
@@ -1049,6 +1254,14 @@ describe('conformance', () => {
       seed: w => w.issues.set(7, issueJson({ assignees: [grace] })),
     },
     { name: 'workitem.close', fields: { ref, reason: 'completed' } },
+    {
+      name: 'workitem.close',
+      label: 'workitem.close (not_planned)',
+      fields: { ref, reason: 'not_planned' },
+      seed: w => {
+        w.labels.push(labelJson('not-planned'));
+      },
+    },
     { name: 'workitem.edit-body', fields: { ref, body: 'New body' } },
     { name: 'repo.label.ensure', fields: { repo, name: 'new', color: 'abcdef', description: 'D' } },
   ];
@@ -1059,16 +1272,16 @@ describe('conformance', () => {
     ['unverified', 'verification_failed'],
   ];
 
-  for (const { name, fields, seed } of cases) {
+  for (const { name, label, fields, seed } of cases) {
     for (const [mode, expected] of modes) {
-      test(`${name} is ${expected} when the write is ${mode}`, async () => {
+      test(`${label ?? name} is ${expected} when the write is ${mode}`, async () => {
         const w = world(mode);
         seed?.(w);
         const mutation = request(name, fields) as ForgeMutationRequest;
         const failures = await runForgeMutationConformance(
           req => handleGitLabOperation(req, options(w.fake)),
           gitlabPluginMetadata,
-          [{ name: `${name}:${mode}`, request: mutation, expectedOutcome: expected }]
+          [{ name: `${label ?? name}:${mode}`, request: mutation, expectedOutcome: expected }]
         );
         expect(failures).toEqual([]);
         expect(w.fake.writes()).toHaveLength(1);
