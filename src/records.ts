@@ -56,6 +56,8 @@ export const gitlabMergeRequestSchema = z.looseObject({
   updated_at: z.string(),
   merged_at: z.string().nullable().optional(),
   closed_at: z.string().nullable().optional(),
+  merge_when_pipeline_succeeds: z.boolean().nullable().optional(),
+  merge_error: z.string().nullable().optional(),
 });
 export type GitLabMergeRequest = z.infer<typeof gitlabMergeRequestSchema>;
 
