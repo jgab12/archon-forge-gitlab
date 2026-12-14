@@ -670,3 +670,211 @@ describe('through the plugin dispatcher', () => {
     await conforms(refused, 'refused');
   });
 });
+
+describe('pr.merge merge trains and auto-merge', () => {
+  const options = (gitlab: FakeGitLab) => ({
+    token: 'token',
+    fetch: gitlab.fetch,
+    sleep: async () => {},
+  });
+
+  const trainQueuedMr = () =>
+    mr({
+      state: 'opened',
+      merge_when_pipeline_succeeds: true,
+      merge_commit_sha: null,
+      squash_commit_sha: null,
+      merged_at: null,
+      detailed_merge_status: 'mergeable',
+    });
+
+  test('refuses before writing when the project has merge trains enabled', async () => {
+    const gitlab = fakeGitLab([
+      [`GET ${MR}`, { body: mr() }],
+      [
+        `GET ${P}`,
+        {
+          body: {
+            id: 5,
+            path_with_namespace: 'group/app',
+            squash_option: 'default_off',
+            merge_trains_enabled: true,
+          },
+        },
+      ],
+    ]);
+    const { ctx, phases } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response.ok ? '' : response.error.message).toContain('merge trains');
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        observed: { number: 7, state: 'open' },
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    await conforms(response, 'refused');
+    expect(gitlab.writes()).toEqual([]);
+    expect(phases).toEqual([]);
+  });
+
+  test('merges normally when merge_trains_enabled is explicitly false', async () => {
+    const gitlab = merging(
+      [merged()],
+      [commitRoute],
+      [
+        `GET ${P}`,
+        {
+          body: {
+            id: 5,
+            path_with_namespace: 'group/app',
+            squash_option: 'default_off',
+            merge_trains_enabled: false,
+          },
+        },
+      ]
+    );
+    const { ctx } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response).toMatchObject({ ok: true, result: { value: { outcome: 'applied' } } });
+    await conforms(response, 'applied');
+  });
+
+  test('refuses before writing when the merge request is already queued for auto-merge or a merge train', async () => {
+    const gitlab = fakeGitLab([[`GET ${MR}`, { body: trainQueuedMr() }]]);
+    const { ctx, phases } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response.ok ? '' : response.error.message).toContain('merge train');
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        observed: { number: 7, state: 'open' },
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    await conforms(response, 'refused');
+    expect(gitlab.writes()).toEqual([]);
+    expect(phases).toEqual([]);
+  });
+
+  test('a merge-train queued HTTP 200 response never reports applied and settles immediately as verification_failed', async () => {
+    // Reproduces GitLab's `PUT .../merge` response when an MR joins a merge train (HTTP 200,
+    // `state: "opened"`, `merge_when_pipeline_succeeds: true`, no merge commit yet).
+    const state = { accepted: false };
+    const gitlab = fakeGitLab([
+      projectRoute,
+      [
+        `GET ${MR}`,
+        (): Reply => ({ body: state.accepted ? trainQueuedMr() : mr() }),
+      ],
+      [
+        `PUT ${MERGE}`,
+        (): Reply => {
+          state.accepted = true;
+          return { status: 200, body: trainQueuedMr() };
+        },
+      ],
+    ]);
+    const { ctx, phases, sleeps } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response.ok ? '' : response.error.message).toContain('merge train');
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'invalid_response' },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'verification_failed',
+        leaveBehind: 'the merge request is queued for auto-merge or a merge train and may merge later',
+        observed: { number: 7, state: 'open' },
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    expect(response.ok ? undefined : response.mutation?.merge).not.toHaveProperty('landed');
+    await conforms(response, 'verification_failed');
+    expect(phases).toEqual(['submitted', 'acknowledged']);
+    expect(sleeps).toEqual([]);
+    expect(gitlab.writes()).toHaveLength(1);
+  });
+
+  test('still polls past transient locked state even if merge_when_pipeline_succeeds is true', async () => {
+    const gitlab = merging([mr({ state: 'locked', merge_when_pipeline_succeeds: true }), merged()]);
+    const { ctx, sleeps } = context(gitlab);
+    const response = await mergeMergeRequest(request, ctx);
+    expect(response).toMatchObject({ ok: true, result: { value: { outcome: 'applied' } } });
+    await conforms(response, 'applied');
+    expect(sleeps).toEqual([1_000]);
+  });
+
+  test('reconciliation after a train-queued response refuses while queued, then reports landed commit once merged', async () => {
+    const state = { accepted: false };
+    const queued = fakeGitLab([
+      projectRoute,
+      [`GET ${MR}`, (): Reply => ({ body: state.accepted ? trainQueuedMr() : mr() })],
+      [
+        `PUT ${MERGE}`,
+        (): Reply => {
+          state.accepted = true;
+          return { status: 200, body: trainQueuedMr() };
+        },
+      ],
+    ]);
+    const first = await handleGitLabOperation(request, options(queued));
+    expect(first).toMatchObject({
+      ok: false,
+      mutation: { op: 'pr.merge', outcome: 'verification_failed' },
+    });
+    await conforms(first, 'verification_failed');
+
+    // Follow-up while still on the merge train refuses without writing.
+    const stillQueued = fakeGitLab([[`GET ${MR}`, { body: trainQueuedMr() }]]);
+    const second = await handleGitLabOperation(request, options(stillQueued));
+    expect(second).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: { op: 'pr.merge', outcome: 'refused', observed: { state: 'open' } },
+    });
+    expect(stillQueued.writes()).toEqual([]);
+    await conforms(second, 'refused');
+
+    // Follow-up after the train finishes merging reports the landed commit and merge timestamp.
+    const landedLater = fakeGitLab([[`GET ${MR}`, { body: merged() }]]);
+    const third = await handleGitLabOperation(request, options(landedLater));
+    expect(third).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict' },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        observed: { state: 'merged' },
+        merge: { landed: { commit: LANDED, tree: null, parents: null }, merged_at: MERGED_AT },
+      },
+    });
+    expect(landedLater.writes()).toEqual([]);
+    await conforms(third, 'refused');
+  });
+
+  test('GitLab rejecting a direct merge with 405 under merge-train enforcement maps to refused', async () => {
+    const gitlab = fakeGitLab([
+      projectRoute,
+      [`GET ${MR}`, { body: mr() }],
+      [`PUT ${MERGE}`, { status: 405, body: { message: '405 Method Not Allowed' } }],
+    ]);
+    const response = await handleGitLabOperation(request, options(gitlab));
+    expect(response).toMatchObject({
+      ok: false,
+      error: { kind: 'conflict', status: 405 },
+      mutation: {
+        op: 'pr.merge',
+        outcome: 'refused',
+        merge: { method: 'squash', conditions: { head: HEAD } },
+      },
+    });
+    await conforms(response, 'refused');
+  });
+});

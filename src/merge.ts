@@ -18,7 +18,10 @@ type MergeRequest = Extract<ForgeMutationRequest, { op: 'pr.merge' }>;
 
 const PREPARE_WAITS_MS = [1_000, 2_000] as const;
 
-const projectSettingsSchema = z.looseObject({ squash_option: z.string().nullable().optional() });
+const projectSettingsSchema = z.looseObject({
+  squash_option: z.string().nullable().optional(),
+  merge_trains_enabled: z.boolean().nullable().optional(),
+});
 
 const commitSchema = z.looseObject({
   id: z.string().min(1),
@@ -107,6 +110,16 @@ export async function mergeMergeRequest(
       pr: observed,
     });
   }
+  // GitLab exposes active auto-merge and merge-train scheduling as `merge_when_pipeline_succeeds`.
+  // Calling `PUT .../merge` again on an already-queued MR could bypass an active merge train
+  // (restarting other cars' pipelines) or fail with 405 under merge-train enforcement.
+  if (before.merge_when_pipeline_succeeds === true) {
+    return refused(
+      request,
+      conflict('Merge request is already queued for auto-merge or a merge train'),
+      { pr: observed }
+    );
+  }
   // GitLab applies the `squash` a merge sends only when it is true, so a merge request already
   // set to squash (its own box ticked, or the project's default) squashes whatever `squash:
   // false` says. `squash_on_merge` is what GitLab will do; `squash` is the merge request's own
@@ -116,14 +129,24 @@ export async function mergeMergeRequest(
       pr: observed,
     });
   }
-  // The project's squash setting overrides the squash flag a merge sends, so a method it
-  // forbids would merge another way and still be reported as the one asked for.
-  const { squash_option } = await gitlabGet(
+  // Project merge settings: squash overrides and merge-train enablement are checked before writing.
+  const { squash_option, merge_trains_enabled } = await gitlabGet(
     ctx.fetch,
     ctx.token,
     projectUrl(repo),
     projectSettingsSchema
   );
+  // Factory projects must not use merge trains: `pr.merge` requires an immediate merge with
+  // read-back proof of the landed commit, whereas a direct `PUT .../merge` without `auto_merge`
+  // either bypasses an active train (restarting other cars' pipelines) or fails with 405 under
+  // merge-train enforcement.
+  if (merge_trains_enabled === true) {
+    return refused(
+      request,
+      conflict('The project has merge trains enabled; pr.merge requires an immediate merge'),
+      { pr: observed }
+    );
+  }
   if (request.method === 'squash' && squash_option === 'never') {
     return refused(request, conflict('The project does not allow squash merges'), { pr: observed });
   }
@@ -148,6 +171,9 @@ export async function mergeMergeRequest(
   // GitLab accepts a merge and runs it in a background job, so the merge request reads as
   // merged only some time after the acknowledgement. One still open when the waits run out is
   // not a failed merge: the job may yet finish, which is what `leaveBehind` says.
+  // If GitLab queued the MR for auto-merge or a merge train instead (`state === 'opened'` and
+  // `merge_when_pipeline_succeeds === true`), settle immediately rather than waiting for a full
+  // pipeline; `pr.merge` never reports `applied` before the merge exists.
   const leaveBehind = 'the merge request may be merged';
   let after: GitLabMergeRequest;
   try {
@@ -155,13 +181,24 @@ export async function mergeMergeRequest(
       ctx,
       repo,
       number,
-      mr => mr.state === 'merged' || mr.state === 'closed'
+      mr =>
+        mr.state === 'merged' ||
+        mr.state === 'closed' ||
+        (mr.state === 'opened' && mr.merge_when_pipeline_succeeds === true)
     );
   } catch (cause) {
     return unreadable(request, 'Merged merge request could not be read back', cause, leaveBehind);
   }
   const pr = await toPrRecord(ctx.fetch, ctx.token, repo, after);
   if (pr.state === 'open') {
+    if (after.merge_when_pipeline_succeeds === true) {
+      return unverified(
+        request,
+        'GitLab queued the merge request for auto-merge or a merge train instead of merging it immediately',
+        'the merge request is queued for auto-merge or a merge train and may merge later',
+        { pr }
+      );
+    }
     // GitLab keeps the reason a background merge failed; it is shown, never acted on.
     const reason = typeof after.merge_error === 'string' ? after.merge_error.slice(0, 300) : '';
     return unverified(

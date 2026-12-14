@@ -90,6 +90,16 @@ argument from your own config, never from repository config.
   the merge if the head moved. Only the `head` condition is enforced; `base` and `tree` are
   refused before writing. `squash` maps to GitLab's `squash` flag. The project's merge method
   (merge commit, semi-linear, fast-forward) still applies.
+- **Merge trains:** Factory projects must not use GitLab merge trains. `pr.merge` requires an
+  immediate merge with read-back proof of the landed commit, whereas merge trains run asynchronous
+  multi-MR pipelines (and direct `PUT …/merge` without `auto_merge` either bypasses an active train
+  and restarts other cars' pipelines, or returns `405` when merge-train enforcement is enabled).
+  `pr.merge` therefore refuses before writing if the project reports `merge_trains_enabled: true`
+  or the merge request is already queued (`merge_when_pipeline_succeeds: true`). If GitLab ever
+  queues the merge asynchronously anyway (HTTP `200` with `state: "opened"` and
+  `merge_when_pipeline_succeeds: true`), `pr.merge` never claims `applied` — it reports
+  `verification_failed` with the observed open MR and a `leaveBehind` note so callers reconcile
+  via a follow-up read (`pr.view` or `pr.merge`).
 - **Checks:** a check is a pipeline job, named `<stage> / <job>`. External commit statuses are
   reported too. `allow_failure` jobs don't gate. Pipelines that ran in a fork project are not
   read, because their jobs can't be addressed under the target project.
