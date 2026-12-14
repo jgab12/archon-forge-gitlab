@@ -23,6 +23,7 @@ import {
 } from '@archon/forge/operations';
 import {
   GitLabError,
+  gitlabErrorDetail,
   gitlabGet,
   gitlabPages,
   gitlabRequest,
@@ -32,7 +33,7 @@ import {
 } from './api';
 import { firstLine, quickActionLine, recordedDigest, savedBody } from './comments';
 import type { WriteContext } from './lifecycle';
-import { applied, failure, refused, unverified } from './mutation-outcome';
+import { applied, failure, refused, unknown, unverified } from './mutation-outcome';
 import {
   gitlabIssueSchema,
   gitlabMergeRequestSchema,
@@ -548,6 +549,11 @@ export async function editWorkItemBody(
       });
 }
 
+/** Label used to record a `not_planned` close reason on GitLab, which has no native close reason. */
+export const NOT_PLANNED_LABEL = 'not-planned';
+const NOT_PLANNED_LABEL_COLOR = '6e7781';
+const NOT_PLANNED_LABEL_DESCRIPTION = 'Issue closed as not planned';
+
 /** An issue's `_links` name the issue it was closed as a duplicate of, when it was. */
 const issueDetailSchema = gitlabIssueSchema.extend({
   _links: z.looseObject({ closed_as_duplicate_of: z.string().nullish() }).optional(),
@@ -555,12 +561,16 @@ const issueDetailSchema = gitlabIssueSchema.extend({
 type IssueDetail = z.infer<typeof issueDetailSchema>;
 
 /**
- * The reason a closed issue was closed for, as far as GitLab records one: a duplicate when it
- * names the original, otherwise `completed`, the only other way GitLab closes an issue.
+ * The reason a closed issue was closed for, as far as GitLab records one:
+ * - a duplicate when GitLab's `_links.closed_as_duplicate_of` names the original,
+ * - `not_planned` when the closed issue carries the `not-planned` label,
+ * - otherwise `completed`, GitLab's only other closed state.
  */
-function closedReason(issue: IssueDetail): 'completed' | 'duplicate' | null {
+function closedReason(issue: IssueDetail): 'completed' | 'not_planned' | 'duplicate' | null {
   if (issue.state !== 'closed') return null;
-  return issue._links?.closed_as_duplicate_of ? 'duplicate' : 'completed';
+  if (issue._links?.closed_as_duplicate_of) return 'duplicate';
+  if ((issue.labels ?? []).includes(NOT_PLANNED_LABEL)) return 'not_planned';
+  return 'completed';
 }
 
 /**
@@ -568,12 +578,16 @@ function closedReason(issue: IssueDetail): 'completed' | 'duplicate' | null {
  * duplicate only through the `/duplicate #<original>` quick action, which needs the original's
  * number that a close request does not carry. So:
  *
- * - `completed` closes the issue with `state_event: close`; read back, an issue closed with no
- *   original named is `completed`, GitLab's only other closed state.
+ * - `completed` closes the issue with `state_event: close` (removing `not-planned` if a reopened
+ *   issue still carried it); read back, a closed issue with neither a duplicate link nor the
+ *   `not-planned` label is `completed`.
+ * - `not_planned` ensures the `not-planned` label exists on the project (using `repo.label.ensure`
+ *   semantics: create if missing, leave an existing operator label untouched), closes the issue
+ *   with `state_event: close` and `add_labels: not-planned`, and reads both the closed state and
+ *   the label back.
  * - `duplicate` is applied only to an issue GitLab already shows closed as a duplicate. Closing
  *   an open one as a duplicate is refused as `unsupported_op`: closing it plain would leave a
  *   state the read-back cannot report as a duplicate, and the reason would be invented.
- * - `not_planned` is always refused as `unsupported_op`: GitLab has no such state to read back.
  *
  * An issue already closed for another reason is a conflict, as the contract says: a close never
  * rewrites an earlier reason.
@@ -583,12 +597,6 @@ export async function closeWorkItem(
   ctx: WriteContext
 ): Promise<ForgeResponse> {
   const { repo, number } = request.ref;
-  if (request.reason === 'not_planned')
-    return refused(request, {
-      kind: 'unsupported_op',
-      message:
-        'GitLab records no close reason on an issue, so it cannot close one as not planned. Close it as completed and give the reason in a comment.',
-    });
   const url = projectUrl(repo, `/issues/${String(number)}`);
   const before = await gitlabGet(ctx.fetch, ctx.token, url, issueDetailSchema);
   const workitem = workItemRecord(repo, before);
@@ -603,12 +611,94 @@ export async function closeWorkItem(
       message:
         'GitLab records a duplicate only against its original issue, which a close request does not name, so it cannot close this issue as a duplicate. Close it as completed and link the original in a comment.',
     });
-  await write(ctx, url, 'PUT', { state_event: 'close' });
-  const after = await gitlabGet(ctx.fetch, ctx.token, url, issueDetailSchema);
+
+  const beforeLabels = before.labels ?? [];
+  let createdLabel = false;
+  if (request.reason === 'not_planned' && !beforeLabels.includes(NOT_PLANNED_LABEL)) {
+    const existing = await findLabel(ctx.fetch, ctx.token, repo, NOT_PLANNED_LABEL);
+    if (!existing) {
+      ctx.submit('submitted');
+      try {
+        await gitlabRequest(
+          ctx.fetch,
+          ctx.token,
+          projectUrl(repo, '/labels'),
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              name: NOT_PLANNED_LABEL,
+              color: `#${NOT_PLANNED_LABEL_COLOR}`,
+              description: NOT_PLANNED_LABEL_DESCRIPTION,
+            }),
+          },
+          () => {
+            createdLabel = true;
+            ctx.submit('acknowledged');
+          }
+        );
+      } catch (cause) {
+        if (cause instanceof GitLabError && cause.detail.status === 409) {
+          let raced: Label | undefined;
+          try {
+            raced = await findLabel(ctx.fetch, ctx.token, repo, NOT_PLANNED_LABEL);
+          } catch (lookupCause) {
+            return refused(request, gitlabErrorDetail(lookupCause));
+          }
+          if (!raced) return refused(request, cause.detail);
+        } else {
+          throw cause;
+        }
+      }
+    }
+  }
+
+  const updateBody: Record<string, string> = { state_event: 'close' };
+  if (request.reason === 'not_planned') {
+    updateBody.add_labels = NOT_PLANNED_LABEL;
+  } else if (beforeLabels.includes(NOT_PLANNED_LABEL)) {
+    updateBody.remove_labels = NOT_PLANNED_LABEL;
+  }
+
+  try {
+    ctx.submit('submitted');
+    await gitlabRequest(
+      ctx.fetch,
+      ctx.token,
+      url,
+      { method: 'PUT', body: JSON.stringify(updateBody) },
+      () => {
+        ctx.submit('acknowledged');
+      }
+    );
+  } catch (cause) {
+    if (!createdLabel) throw cause;
+    const error = gitlabErrorDetail(cause);
+    if (cause instanceof GitLabError && cause.definitiveRefusal) {
+      return unverified(
+        request,
+        error.message,
+        `repository label "${NOT_PLANNED_LABEL}" was created, but the issue close was refused`,
+        { workitem },
+        error
+      );
+    }
+    return unknown(request, error);
+  }
+
+  const leaveBehind = createdLabel
+    ? `the issue may be closed and repository label "${NOT_PLANNED_LABEL}" may exist`
+    : 'the issue may be closed';
+  let after: IssueDetail;
+  try {
+    after = await gitlabGet(ctx.fetch, ctx.token, url, issueDetailSchema);
+  } catch (cause) {
+    const error = gitlabErrorDetail(cause);
+    return unverified(request, error.message, leaveBehind, {}, error);
+  }
   const observed = workItemRecord(repo, after);
   return closedReason(after) === request.reason
     ? applied(request, { changed: true, workitem: observed, reason: request.reason })
-    : unverified(request, 'Issue close read-back did not match', 'the issue may be closed', {
+    : unverified(request, 'Issue close read-back did not match', leaveBehind, {
         workitem: observed,
       });
 }

@@ -96,11 +96,13 @@ argument from your own config, never from repository config.
 - **Reviews:** `pr.review.submit` posts a summary note, or draft notes plus a bulk publish when
   there are inline comments. GitLab approvals and reviewer states (`requested_changes`,
   `reviewed`) show up in `pr.reviews`.
-- **Close reasons:** GitLab issues have no close reason. `workitem.close` with `completed`
-  closes the issue. `duplicate` is accepted only for an issue GitLab already shows as closed
-  as a duplicate, and `not_planned` is refused as `unsupported_op`. Both would otherwise record
-  a reason the read-back cannot confirm. GitLab marks a duplicate only against its original
-  issue, which the close request does not carry.
+- **Close reasons:** GitLab issues have no native close reason. `workitem.close` with
+  `completed` closes the issue (stripping `not-planned` if a reopened issue still carried it).
+  `not_planned` ensures the `not-planned` label exists on the project (creating it with
+  `repo.label.ensure` semantics if missing, leaving any existing operator label untouched),
+  closes the issue with that label, and reads both back. `duplicate` is accepted only for an
+  issue GitLab already shows as closed as a duplicate, because GitLab marks a duplicate only
+  against its original issue, which the close request does not carry.
 
 ## Develop
 
