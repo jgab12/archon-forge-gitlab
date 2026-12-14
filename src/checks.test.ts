@@ -585,6 +585,217 @@ describe('checks.state', () => {
       GitLabError
     );
   });
+
+  describe('MR pipelines, merged-results pipelines, and gating parity', () => {
+    const mustSucceed = (allowSkipped?: boolean | null) => ({
+      body: {
+        default_branch: 'main',
+        only_allow_merge_if_pipeline_succeeds: true,
+        ...(allowSkipped !== undefined ? { allow_merge_on_skipped_pipeline: allowSkipped } : {}),
+      },
+    });
+
+    test('a passing MR head_pipeline wins over a failed branch pipeline on the same commit', async () => {
+      const mrPipe = pipeline(21, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'success',
+      });
+      const branchPipe = pipeline(20, { sha: SHA, ref: 'feat', source: 'push', status: 'failed' });
+      const { value, gitlab } = await readState({
+        project: mustSucceed(),
+        mr: { head_pipeline: mrPipe },
+        pipelines: [mrPipe, branchPipe],
+        jobs: {
+          20: [job(201, 'branch-only', 'failed')],
+          21: [job(211, 'mr-check', 'success')],
+        },
+      });
+      expect(value.units.map(entry => entry.unit.name)).toEqual(['test / mr-check']);
+      expect(value.summary.state).toBe('green');
+      expect(value.runsPending).toBe(false);
+      expect(value.required?.summary.state).toBe('green');
+      expect(gitlab.calls.some(call => call.path.includes('/pipelines/20/'))).toBe(false);
+    });
+
+    test('a failing MR head_pipeline is red even when a branch pipeline on the same commit passed', async () => {
+      const mrPipe = pipeline(21, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'failed',
+      });
+      const branchPipe = pipeline(20, { sha: SHA, ref: 'feat', source: 'push', status: 'success' });
+      const { value } = await readState({
+        project: mustSucceed(),
+        mr: { head_pipeline: mrPipe },
+        pipelines: [mrPipe, branchPipe],
+        jobs: {
+          20: [job(201, 'branch-only', 'success')],
+          21: [job(211, 'mr-check', 'failed')],
+        },
+      });
+      expect(value.units.map(entry => entry.unit.name)).toEqual(['test / mr-check']);
+      expect(value.summary.state).toBe('red');
+      expect(value.required?.summary.state).toBe('red');
+    });
+
+    test('a passing merged-results head_pipeline wins over failed/running branch and detached MR pipelines', async () => {
+      const mergedPipe = pipeline(30, {
+        sha: MERGE_SHA,
+        ref: 'refs/merge-requests/7/merge',
+        source: 'merge_request_event',
+        status: 'success',
+      });
+      const detachedPipe = pipeline(29, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'failed',
+      });
+      const branchPipe = pipeline(28, { sha: SHA, ref: 'feat', source: 'push', status: 'running' });
+      const { value, gitlab } = await readState({
+        project: mustSucceed(),
+        mr: { head_pipeline: mergedPipe },
+        pipelines: [detachedPipe, branchPipe],
+        jobs: {
+          28: [job(281, 'branch-slow', 'running')],
+          29: [job(291, 'detached-unit', 'failed')],
+          30: [job(301, 'merged-unit', 'success')],
+        },
+      });
+      expect(value.revision).toBe(SHA);
+      expect(value.units.map(entry => entry.unit.name)).toEqual(['test / merged-unit']);
+      expect(value.summary.state).toBe('green');
+      expect(value.runsPending).toBe(false);
+      expect(value.required?.summary.state).toBe('green');
+      expect(gitlab.calls.some(call => call.path.includes('/pipelines/28/'))).toBe(false);
+      expect(gitlab.calls.some(call => call.path.includes('/pipelines/29/'))).toBe(false);
+    });
+
+    test('a failing merged-results head_pipeline is red even when a branch pipeline on HEAD passed', async () => {
+      const mergedPipe = pipeline(30, {
+        sha: MERGE_SHA,
+        ref: 'refs/merge-requests/7/merge',
+        source: 'merge_request_event',
+        status: 'failed',
+      });
+      const branchPipe = pipeline(28, { sha: SHA, ref: 'feat', source: 'push', status: 'success' });
+      const { value } = await readState({
+        project: mustSucceed(),
+        mr: { head_pipeline: mergedPipe },
+        pipelines: [branchPipe],
+        jobs: {
+          28: [job(281, 'branch-unit', 'success')],
+          30: [job(301, 'merged-unit', 'failed')],
+        },
+      });
+      expect(value.units.map(entry => entry.unit.name)).toEqual(['test / merged-unit']);
+      expect(value.summary.state).toBe('red');
+      expect(value.required?.summary.state).toBe('red');
+    });
+
+    test('a stale non-merged-results head_pipeline from an earlier commit is ignored after a push', async () => {
+      const stalePipe = pipeline(15, {
+        sha: OLD_SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'success',
+      });
+      const { value, gitlab } = await readState({
+        project: mustSucceed(),
+        mr: { sha: SHA, head_pipeline: stalePipe },
+        pipelines: [],
+        jobs: { 15: [job(151, 'old-unit', 'success')] },
+      });
+      expect(value.units).toEqual([]);
+      expect(value.summary.state).toBe('none');
+      expect(value.required?.summary.state).toBe('pending');
+      expect(value.required?.units[0]?.nativeState).toBe('expected');
+      expect(gitlab.calls.some(call => call.path.includes('/pipelines/15/'))).toBe(false);
+    });
+
+    test('fallback commit listing excludes pipelines belonging to other merge requests on the same SHA', async () => {
+      const ownMrPipe = pipeline(41, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'success',
+      });
+      const otherMrPipe = pipeline(42, {
+        sha: SHA,
+        ref: 'refs/merge-requests/8/head',
+        source: 'merge_request_event',
+        status: 'failed',
+      });
+      const { value, gitlab } = await readState({
+        project: mustSucceed(),
+        mr: { head_pipeline: null },
+        pipelines: [otherMrPipe, ownMrPipe],
+        jobs: {
+          41: [job(411, 'own-mr', 'success')],
+          42: [job(421, 'other-mr', 'failed')],
+        },
+      });
+      expect(value.units.map(entry => entry.unit.name)).toEqual(['test / own-mr']);
+      expect(value.summary.state).toBe('green');
+      expect(value.required?.summary.state).toBe('green');
+      expect(gitlab.calls.some(call => call.path.includes('/pipelines/42/'))).toBe(false);
+    });
+
+    test('a skipped gating pipeline is red when Pipelines must succeed and skipped pipelines are disallowed', async () => {
+      const skippedPipe = pipeline(50, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'skipped',
+      });
+      const { value } = await readState({
+        project: mustSucceed(false),
+        mr: { head_pipeline: skippedPipe },
+        jobs: { 50: [job(501, 'unit', 'skipped')] },
+      });
+      expect(value.summary.state).toBe('red');
+      expect(value.required?.summary.state).toBe('red');
+      expect(value.units.some(entry => entry.unit.id === 'pipeline-50' && entry.state === 'red')).toBe(
+        true
+      );
+    });
+
+    test('a skipped gating pipeline with null allow_merge_on_skipped_pipeline is treated as disallowed (red)', async () => {
+      const skippedPipe = pipeline(51, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'skipped',
+      });
+      const { value } = await readState({
+        project: mustSucceed(null),
+        mr: { head_pipeline: skippedPipe },
+        jobs: { 51: [] },
+      });
+      expect(value.summary.state).toBe('red');
+      expect(value.required?.summary.state).toBe('red');
+    });
+
+    test('a skipped gating pipeline agrees with GitLab when allow_merge_on_skipped_pipeline is true', async () => {
+      const skippedPipe = pipeline(52, {
+        sha: SHA,
+        ref: 'refs/merge-requests/7/head',
+        source: 'merge_request_event',
+        status: 'skipped',
+      });
+      const { value } = await readState({
+        project: mustSucceed(true),
+        mr: { head_pipeline: skippedPipe },
+        jobs: { 52: [job(521, 'unit', 'skipped')] },
+      });
+      expect(value.summary.state).toBe('green');
+      expect(value.required?.summary.state).toBe('green');
+      expect(value.units.some(entry => entry.unit.id === 'pipeline-52')).toBe(false);
+    });
+  });
 });
 
 describe('checks.commit', () => {
@@ -639,6 +850,43 @@ describe('checks.commit', () => {
       ok: false,
       error: { kind: 'not_found', message: 'group/app reports no default branch' },
     });
+  });
+
+  test('at an MR head SHA discovers merged-results pipelines when no pipeline ran on the head SHA', async () => {
+    const mergedPipe = pipeline(60, {
+      sha: MERGE_SHA,
+      ref: 'refs/merge-requests/7/merge',
+      source: 'merge_request_event',
+      status: 'failed',
+    });
+    const gitlab = fakeGitLab([
+      ...scenarioRoutes({
+        mr: { head_pipeline: mergedPipe },
+        pipelines: [],
+        jobs: { 60: [job(601, 'merged-unit', 'failed')] },
+      }),
+      [
+        `GET ${PROJECT}/repository/commits/${SHA}/merge_requests`,
+        { body: [{ iid: 7, project_id: 1, state: 'opened', sha: SHA }] },
+      ],
+    ]);
+    const request = commitRequest({ kind: 'revision', revision: SHA });
+    const response = await handleGitLabChecksCommit(request, gitlab.fetch, 't');
+    expectContract(request, response);
+    if (!response.ok || response.result.op !== 'checks.commit') throw new Error('expected commit');
+    expect(response.result.value.revision).toBe(SHA);
+    expect(response.result.value.units.map(entry => entry.unit.name)).toEqual(['test / merged-unit']);
+    expect(response.result.value.summary.state).toBe('red');
+  });
+
+  test('at a revision with no pipelines and no associated MR returns none cleanly', async () => {
+    const gitlab = fakeGitLab(scenarioRoutes({ pipelines: [] }));
+    const request = commitRequest({ kind: 'revision', revision: SHA });
+    const response = await handleGitLabChecksCommit(request, gitlab.fetch, 't');
+    expectContract(request, response);
+    if (!response.ok || response.result.op !== 'checks.commit') throw new Error('expected commit');
+    expect(response.result.value.units).toEqual([]);
+    expect(response.result.value.summary.state).toBe('none');
   });
 });
 
@@ -976,6 +1224,27 @@ describe('checks.rerun', () => {
       await refusal(
         rerunRequest(),
         retrying({ jobs: { 101: elsewhere } }),
+        'conflict',
+        'Selected check does not belong to a pipeline of the requested revision'
+      );
+    });
+
+    test('a job of a stale non-merged-results head pipeline from an earlier commit', async () => {
+      const stale = job(101, 'unit', 'failed', { pipeline: { id: 11, sha: OLD_SHA } });
+      await refusal(
+        rerunRequest(),
+        retrying({
+          jobs: { 101: stale },
+          mr: {
+            sha: SHA,
+            head_pipeline: pipeline(11, {
+              sha: OLD_SHA,
+              ref: 'refs/merge-requests/7/head',
+              source: 'merge_request_event',
+              status: 'failed',
+            }),
+          },
+        }),
         'conflict',
         'Selected check does not belong to a pipeline of the requested revision'
       );
